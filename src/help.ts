@@ -68,7 +68,7 @@ const SECTIONS: Record<SectionName, Section> = {
   doctor: {
     title: 'Doctor',
     lines: [
-      '  --test <cmd> / --doctor-test <cmd>  test command (default: <package manager> run test)',
+      '  --test <cmd> / --doctor-test <cmd>  test command (default: <pm> run test; skipped if none)',
       '  --doctor-install <cmd>              install command run after each upgrade',
     ],
   },

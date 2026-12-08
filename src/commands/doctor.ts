@@ -15,7 +15,16 @@ interface Outcome {
   to: string;
   ok: boolean;
   stage?: 'install' | 'test';
-  output?: string;
+}
+
+/** A project's test status: `run` = use it as a safety net; the others are skipped. */
+type TestMode = 'run' | 'none' | 'broken';
+
+/** True when package.json defines a real `test` script (not npm's placeholder). */
+function hasTestScript(p: Project): boolean {
+  const scripts = p.json.scripts as Record<string, unknown> | undefined;
+  const t = scripts?.test;
+  return typeof t === 'string' && t.trim() !== '' && !/no test specified/i.test(t);
 }
 
 /**
@@ -49,12 +58,14 @@ export async function doctorCommand(ctx: Ctx, roots: string[]): Promise<number> 
     }
   }
 
-  const runTests = async (projects: Project[]): Promise<{ ok: boolean; output: string }> => {
+  const custom = ctx.opts.test as string | undefined;
+  const modes = new Map<Project, TestMode>(allProjects.map((p) => [p, custom || hasTestScript(p) ? 'run' : 'none']));
+  const runTests = async (projects: Project[]): Promise<boolean> => {
     for (const p of projects) {
-      const r = await runShell(testFor(p), p.dir);
-      if (r.code !== 0) return { ok: false, output: `${rel(p.dir)}$ ${testFor(p)}\n${r.output}` };
+      if (modes.get(p) !== 'run') continue;
+      if ((await runShell(testFor(p), p.dir)).code !== 0) return false;
     }
-    return { ok: true, output: '' };
+    return true;
   };
   const forcePm = ctx.opts.packageManager as PackageManager | undefined;
   const customInstall = ctx.opts.doctorInstall as string | undefined;
@@ -74,13 +85,14 @@ export async function doctorCommand(ctx: Ctx, roots: string[]): Promise<number> 
       : { ok: true, output: '' };
   };
 
-  ctx.out(paint('dim', `Baseline: running tests in ${plural(allProjects.length, 'project')}…`));
-  const base = await runTests(allProjects);
-  if (!base.ok) {
-    ctx.err(paint('error', '✖ Tests fail before any upgrade; fix them first.'));
-    ctx.err(base.output.trim().split('\n').slice(-30).join('\n'));
-    return 1;
-  }
+  // Baseline: a project whose tests already fail (or that has none) is checked by install only.
+  const testable = allProjects.filter((p) => modes.get(p) === 'run');
+  if (testable.length) ctx.out(paint('dim', `Baseline: running tests in ${plural(testable.length, 'project')}…`));
+  for (const p of testable) if (!(await runTests([p]))) modes.set(p, 'broken');
+  const none = allProjects.filter((p) => modes.get(p) === 'none').length;
+  const broken = allProjects.filter((p) => modes.get(p) === 'broken').length;
+  if (none) ctx.out(paint('dim', `No test script in ${plural(none, 'project')} — install check only.`));
+  if (broken) ctx.out(paint('warn', `Tests already fail in ${plural(broken, 'project')} — install check only.`));
 
   // One backup of every file doctor may touch, so `depseek undo` reverts the whole run.
   const all = planFileChanges(a.updates.map((u) => ({ entry: u.entry, newRaw: u.newRaw })));
@@ -109,9 +121,9 @@ export async function doctorCommand(ctx: Ctx, roots: string[]): Promise<number> 
     }
     const projects = files.map((f) => f.project);
     const inst = await install(projects);
-    const test = inst.ok ? await runTests(projects) : inst;
-    if (inst.ok && test.ok) {
-      ctx.out(paint('ok', '✓ tests pass'));
+    const testsOk = inst.ok ? await runTests(projects) : false;
+    if (inst.ok && testsOk) {
+      ctx.out(paint('ok', projects.some((p) => modes.get(p) === 'run') ? '✓ tests pass' : '✓ install ok'));
       outcomes.push({ name, from, to, ok: true });
     } else {
       ctx.out(paint('error', `✖ ${inst.ok ? 'tests fail' : 'install fails'} — reverted`));
@@ -119,7 +131,7 @@ export async function doctorCommand(ctx: Ctx, roots: string[]): Promise<number> 
         writeFileSync(f.project.file, f.before);
         f.project.text = f.before;
       }
-      outcomes.push({ name, from, to, ok: false, stage: inst.ok ? 'test' : 'install', output: test.output });
+      outcomes.push({ name, from, to, ok: false, stage: inst.ok ? 'test' : 'install' });
     }
   }
 
@@ -143,11 +155,6 @@ export async function doctorCommand(ctx: Ctx, roots: string[]): Promise<number> 
       ]),
     ),
   );
-  for (const o of outcomes.filter((x) => !x.ok && x.output)) {
-    ctx.out();
-    ctx.out(paint('error', `── ${o.name} ──`));
-    ctx.out(paint('dim', o.output!.trim().split('\n').slice(-15).join('\n')));
-  }
   const kept = outcomes.filter((o) => o.ok).length;
   ctx.out();
   ctx.out(
